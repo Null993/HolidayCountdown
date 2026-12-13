@@ -1,7 +1,8 @@
 # 📅 HolidayCountdown
 
 ### 一个支持智能假期解析、自动 ICS 缓存、本地下班倒计时的桌面工具（PyQt6）
-![预览](预览.png)
+![浅色界面](预览.png)
+![暗色界面](预览-暗色.png)
 
 轻量级桌面工具，能够自动获取中国节假日 ICS 数据，并展示：
 
@@ -41,7 +42,7 @@
 
 ### 🧠 智能 ICS 解析
 * 自动识别调休补班  
-* 解析错误会切至安全模式，保证稳定性  
+* 同步失败时保留已加载的日历，不覆盖有效缓存
 
 ### ⏰ 双段下班倒计时
 | 下班时间 | 倒计时 |
@@ -53,16 +54,16 @@
 
 ### 🪟 实用桌面功能
 * 置顶  
-* 锁定窗口防大小更改  
+* 锁定时仅允许解除锁定，倒计时和日历同步继续运行
 * 透明度滑条  
 
 ### 📦 配置自动保存
-写入 `config.json`，包括：
+Windows 配置保存在 `%LOCALAPPDATA%\HolidayCountdown\config.json`，首次启动时尝试读取旧配置。
 
 * ICS 网址  
 * 中午 / 晚上下班时间  
 * 自动刷新间隔  
-* 是否启用智能计算  
+* 窗口位置、置顶、锁定、外观及托盘偏好
 
 ### 💾 本地 ICS 缓存
 * 首次联网成功后落地到 `holiday_data.ics`  
@@ -75,12 +76,12 @@
 
 ### ✔ 方法一：运行源码
 
-需要 Python 3.11：
+建议使用 Python 3.11 或更高版本。
 
 ```bash
 pip install -r requirements.txt
 python main.py
-````
+```
 
 ### ✔ 方法二：使用 Release 的 EXE 安装包
 
@@ -88,37 +89,28 @@ python main.py
 
 ---
 
-## 📁 项目结构
+## Windows 桌面操作
 
+- **置顶**让窗口保持在普通窗口上方，可独立于锁定切换。
+- **锁定**会在标题栏中仅保留解锁操作，并冻结位置和大小。锁定时无法最小化、关闭、退出或更改设置。点击右上角或托盘菜单中的「解除锁定」即可恢复。锁定用于防止误操作，无法阻止系统关机或任务管理器终止进程。
+- **标题栏**可拖动和双击最大化或还原，滑块实时调整透明度。点击下班卡片里的午间或晚间时间即可修改，按回车或移开焦点确认，修改自动保存。
+- **设置**可切换跟随系统、浅色、深色，调整同步间隔及启动行为。
+- **托盘**单击显示或隐藏，双击显示，右键打开菜单。图标颜色跟随任务栏主题。关闭窗口默认隐藏到托盘，可以在设置中关闭此行为。
+- **开机自启**默认关闭。开启后通过当前用户的 Windows Run 启动项在登录时启动，可选隐藏到托盘。若上次已锁定，启动时优先显示窗口以便解锁。手动重复启动会唤回已有窗口。
+- **离线日历**先读用户缓存，再尝试内置数据。默认日历源优先直连，连接失败时使用系统网络设置重试一次。自定义地址始终沿用系统网络设置。后台联网更新成功后会把缓存写入 `%LOCALAPPDATA%\HolidayCountdown\holiday_data.ics`。
+
+## 测试和打包
+
+在项目根目录用 PowerShell 执行。打包需要 PyInstaller 6 和 Inno Setup 6.7，确保 ISCC.exe 已加入 PATH。
+
+```powershell
+python -m unittest discover -s tests -v
+python -m pip install "pyinstaller>=6,<7"
+python -m PyInstaller -w --noconfirm --clean --onedir --name HolidayCountdown --icon=icon.ico --add-data "icon.ico;." --add-data "holiday_data.ics;." --collect-data ics --collect-data tatsu main.py
+ISCC.exe default.iss
 ```
-HolidayCountdown/
-├─ ui/
-│  ├─ main_window.py        # 主界面
-│  ├─ widgets/              # 自定义组件
-├─ holidays/
-│  ├─ fetcher.py            # ICS 下载与缓存
-│  ├─ parser.py             # ICS 解析
-│  ├─ processor.py          # 假期处理逻辑
-│  ├─ scheduler.py          # 下班倒计时
-├─ main.py                  # 程序入口
-├─ requirements.txt
-├─ holiday_data.ics         # 本地 ICS 缓存（自动生成）
-└─ config.json              # 用户配置（自动生成）
-```
 
----
-
-## 📝 使用说明
-
-1. 启动后自动加载节假日
-2. 可访问网络 → 获取最新 ICS
-3. 离线 → 自动读取缓存
-4. 下班时间支持直接修改并实时保存
-5. 右上角按钮可切换：
-
-   * 📌 置顶
-   * 🔒 锁定窗口
-   * 🌫 透明度调节
+可直接运行 `dist\HolidayCountdown\HolidayCountdown.exe`，分发时需保留整个目录。安装包输出到 `setup\HolidayCountdown-1.4.4-Setup.exe`。
 
 ---
 

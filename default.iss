@@ -3,9 +3,9 @@
 ; Non-commercial use only
 
 #define MyAppName "HolidayCountdown"
-#define MyAppVersion "1.0"
+#define MyAppVersion "1.4.4"
 #define MyAppPublisher "Null_993, Inc."
-#define MyAppExeName "main.exe"
+#define MyAppExeName "HolidayCountdown.exe"
 
 [Setup]
 ; NOTE: The value of AppId uniquely identifies this application. Do not use the same AppId value in installers for other applications.
@@ -28,9 +28,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 ; Remove the following line to run in administrative install mode (install for all users).
 PrivilegesRequired=lowest
-OutputDir=D:\Project\HolidayCountdown\setup
-OutputBaseFilename=HolidayCountdown
-; SetupIconFile=D:\Project\HolidayCountdown\.venv\Scripts\dist\main\resources\design_res_app_icon.png
+OutputDir=setup
+OutputBaseFilename=HolidayCountdown-{#MyAppVersion}-Setup
+SetupIconFile=icon.ico
 SolidCompression=yes
 WizardStyle=modern dynamic
 
@@ -41,9 +41,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "D:\Project\HolidayCountdown\dist\main\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "D:\Project\HolidayCountdown\dist\main\_internal\*"; DestDir: "{app}\_internal\"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\HolidayCountdown\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\HolidayCountdown\_internal\*"; DestDir: "{app}\_internal\"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; NOTE: Don't use "Flags: ignoreversion" on any shared system files
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "HolidayCountdown"; Flags: dontcreatekey uninsdeletevalue
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

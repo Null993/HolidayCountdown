@@ -65,8 +65,9 @@ def parse_ics(ics_text: str, tz_str: str = "Asia/Shanghai") -> List[Holiday]:
         if is_all_day:
             # 全天事件：设为当天 00:00 → 当天 23:59:59
 
-            begin = datetime.combine(begin.date(), time(0, 0, 0, tzinfo=pytz.timezone(tz_str)))
-            end = datetime.combine(end.date() - timedelta(days=1), time(23, 59, 59, tzinfo=pytz.timezone(tz_str)))
+            tz = pytz.timezone(tz_str)
+            begin = tz.localize(datetime.combine(begin.date(), time.min))
+            end = tz.localize(datetime.combine(end.date() - timedelta(days=1), time(23, 59, 59)))
 
         events.append(Holiday(
             uid=getattr(ev.uid, "value", str(ev.uid)) if ev.uid else "",

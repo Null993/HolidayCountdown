@@ -25,12 +25,15 @@
     <Compile Include="holidays\fetcher.py" />
     <Compile Include="holidays\parser.py" />
     <Compile Include="holidays\scheduler.py" />
-    <Compile Include="holidays\__init__.py" />
+    <Compile Include="holidays\processor.py" />
     <Compile Include="main.py" />
     <Compile Include="ui\main_window.py" />
-    <Compile Include="ui\__init__.py" />
+    <Compile Include="ui\settings.py" />
+    <Compile Include="ui\theme.py" />
+    <Compile Include="ui\titlebar.py" />
+    <Compile Include="ui\tray.py" />
     <Compile Include="utils\autostart.py" />
-    <Compile Include="utils\__init__.py" />
+    <Compile Include="utils\storage.py" />
   </ItemGroup>
   <ItemGroup>
     <InterpreterReference Include="Global|VisualStudio|python3.11.1" />

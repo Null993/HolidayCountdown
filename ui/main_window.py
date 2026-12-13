@@ -1,646 +1,457 @@
-# ui/main_window.py
-import sys
-
-import requests
-from PyQt6 import QtWidgets, QtGui, QtCore
-from typing import List
-
-from PyQt6.QtWidgets import QApplication
-
-from holidays.parser import Holiday
-from holidays.parser import parse_ics
-from holidays.processor import merge_and_filter_holidays
-from holidays.scheduler import time_until, compute_smart_holiday_days
 import json
-from datetime import datetime, time as dt_time
-import os
+import sys
+from datetime import datetime
+from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Thread
 
-ICS_CACHE_PATH =  "holiday_data.ics"
-CONFIG_PATH = "config.json"
-ICON_PATH = "icon.ico"
+from PyQt6 import QtCore as C, QtGui as G, QtWidgets as W
 
+from holidays import fetcher
+from holidays.scheduler import compute_smart_holiday_days, time_until
+from ui.settings import Settings
+from ui.theme import stylesheet, title_colors
+from ui.titlebar import TitleBar, resize_hit
+from ui.tray import Tray
+from utils import autostart
+from utils.storage import DATA, DEFAULTS, ROOT, load_config, write_atomic
 
-def resource_path(relative_path):
-    """获取打包后资源的正确路径"""
-    if hasattr(sys, '_MEIPASS'):
-        return os.path.join(sys._MEIPASS, relative_path)
-    return os.path.join(os.path.abspath("."), relative_path)
-
-
-class HolidayItemWidget(QtWidgets.QWidget):
-    def __init__(self, holiday: Holiday, parent=None):
-        super().__init__(parent)
-        self.days_excl_makeup_weekend_label = None
-        self.days_excl_makeup_label = None
-        self.countdown_label = None
-        self.name_label = None
-        self.date_label = None
-        self.duration_label = None
-        self.holiday = holiday
-        self.init_ui()
-
-        self.topmost = False
-        self.locked = False
-        self._locked_pos = None
-        self._locked_size = None
-
-    def init_ui(self):
-        layout = QtWidgets.QHBoxLayout()
-        if self.holiday.flag_None:
-            self.name_label = QtWidgets.QLabel("节日")
-            self.date_label = QtWidgets.QLabel("日期")
-            self.duration_label = QtWidgets.QLabel("放假天数")
-            self.days_excl_makeup_label = QtWidgets.QLabel("排除调休")
-            self.days_excl_makeup_weekend_label = QtWidgets.QLabel("排除调休和双休")
-            self.countdown_label = QtWidgets.QLabel("倒计时")
-        else:
-            self.name_label = QtWidgets.QLabel(self.holiday.name)
-            self.date_label = QtWidgets.QLabel(f"{self.holiday.begin.date()} → {self.holiday.end.date()}")
-            self.duration_label = QtWidgets.QLabel(f"{self.holiday.duration}")
-            self.days_excl_makeup_label = QtWidgets.QLabel(f"{self.holiday.days_excl_makeup}")
-            self.days_excl_makeup_weekend_label = QtWidgets.QLabel(f"{self.holiday.days_excl_makeup_weekend}")
-            self.countdown_label = QtWidgets.QLabel("")
-        layout.addWidget(self.name_label, 1,alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.date_label, 2,alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.duration_label, 1,alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.days_excl_makeup_label, 1,alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.days_excl_makeup_weekend_label, 1,alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.countdown_label, 1,alignment=QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.setLayout(layout)
-
-    def update_countdown(self, now=None):
-        dt = self.holiday.begin
-        t = time_until(dt, now)
-        if t.total_seconds() <= 0:
-            self.countdown_label.setText("进行中/已开始")
-        else:
-            days = t.days
-            hours = (t.seconds // 3600) % 24
-            minutes = (t.seconds // 60) % 60
-            seconds = t.seconds % 60
-            self.countdown_label.setText(f"{days}天 {hours:02d}:{minutes:02d}:{seconds:02d}")
+Qt = C.Qt
 
 
-class MainWindow(QtWidgets.QMainWindow):
-    REFRESH_ICS = QtCore.QTimer
-    UPDATE_UI_TIMER = QtCore.QTimer
-    HOLIDAY_HAED = Holiday(True)
+def label(text, role="secondary"):
+    widget = W.QLabel(text)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setObjectName(role)
+    return widget
 
-    def __init__(self, config_path=CONFIG_PATH):
+
+def card(name):
+    frame = W.QFrame()
+    frame.setObjectName(name)
+    layout = W.QVBoxLayout(frame)
+    layout.setContentsMargins(20, 14, 20, 14)
+    layout.setSpacing(4)
+    return frame, layout
+
+
+def countdown(seconds):
+    seconds = max(0, int(seconds))
+    return f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+
+
+class MainWindow(W.QMainWindow):
+    def __init__(self, config_path=DATA / "config.json"):
         super().__init__()
-        self.status_bar = None
-        self.night_countdown_label = None
-        self.mid_countdown_label = None
-        self.scroll = None
-        self.list_container = None
-        self.refresh_timer = None
-        self.excl_makeup_label = None
-        self.ui_timer = None
-        self.tray = None
-        self.off_apply_btn = None
-        self.excl_makeup_weekend_label = None
-        self.off_countdown_label = None
-        self.total_label = None
-        self.off_mid_time_edit = None
-        self.list_layout = None
-        self.pin_chk = None
-        self.opacity_slider = None
-        self.refresh_btn = None
-        self.lock_chk = None
-        self.off_time_edit = None
-        self.topmost = False
+        self.path = Path(config_path)
+        self.config = load_config(self.path)
+        for key in ("offwork_mid_time", "offwork_time"):
+            value = C.QTime.fromString(self.config[key].strip(), "H:m")
+            self.config[key] = value.toString("HH:mm") if value.isValid() else DEFAULTS[key]
         self.locked = False
-        self.opacity = 1.0
+        self.busy = False
+        self.quitting = False
+        self.rows = []
+        self.results = SimpleQueue()
+        self.setWindowTitle("节假日倒计时")
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+        self.setWindowIcon(G.QIcon(str(ROOT / "icon.ico")))
+        self.setMinimumSize(740, 475)
+        self.resize(820, 620)
+        self.build_ui()
+        self.tray = Tray(self)
+        self.poll = C.QTimer(self, interval=100)
+        self.poll.timeout.connect(self.receive)
+        self.clock = C.QTimer(self, interval=1000)
+        self.clock.timeout.connect(self.tick)
+        self.sync = C.QTimer(self)
+        self.sync.timeout.connect(self.refresh)
+        self.theme_timer = C.QTimer(self, interval=3000)
+        self.theme_timer.timeout.connect(self.tray.update_icon)
+        self.apply_settings()
+        G.QGuiApplication.styleHints().colorSchemeChanged.connect(self.apply_theme)
+        self.pin.setChecked(self.config["topmost"])
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, self.pin.isChecked())
+        self.pin.clicked.connect(self.toggle_pin)
+        self.lock.clicked.connect(self.toggle_lock)
+        self.restoreGeometry(C.QByteArray.fromBase64(self.config["geometry"].encode()))
+        if self.config["locked"]:
+            self.toggle_lock(True)
 
-        self.config_path = resource_path(config_path)
-        self.config = self.load_config()
-
-        # 从配置恢复状态
-        self.topmost = self.config.get("topmost", False)
-        self.locked = self.config.get("locked", False)
-        self.opacity = self.config.get("opacity", 1.0)
-
-        # 其他初始化
-        self.holidays: List[Holiday] = []
-        self.items: List[HolidayItemWidget] = []
-        self.init_ui()
-        self.start_timers()
-        self.load_ics_and_refresh()
-        self._dragging = False
-        self._drag_pos = None
-        icon_path = resource_path(ICON_PATH)
-        self.setWindowIcon(QtGui.QIcon(icon_path))
-
-    def notify(self, title: str, text: str):
-        """使用托盘气泡显示提示信息"""
-        if self.tray:
-            self.tray.showMessage(
-                title,
-                text,
-                QtWidgets.QSystemTrayIcon.MessageIcon.Information,
-                2000
-            )
-
-    # === 新增：统一的安全弹窗函数 === (弃用，换成托盘气泡)
-    def show_safe_dialog(self, title: str, text: str, icon=QtWidgets.QMessageBox.Icon.Information):
-        """
-        安全弹窗：在主窗口置顶状态下仍能正常显示在最前面
-        """
-        msg = QtWidgets.QMessageBox(self)
-        msg.setIcon(icon)
-        msg.setWindowTitle(title)
-        msg.setText(text)
-
-        # 若主窗口置顶，则同步置顶
-        if self.windowFlags() & QtCore.Qt.WindowType.WindowStaysOnTopHint:
-            msg.setWindowFlags(msg.windowFlags() | QtCore.Qt.WindowType.WindowStaysOnTopHint)
-
-        # 强制前置
-        msg.setWindowModality(QtCore.Qt.WindowModality.ApplicationModal)
-        msg.show()
-        msg.raise_()
-        msg.activateWindow()
-
-        msg.exec()
-
-    def load_config(self):
-        if os.path.exists(self.config_path):
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        else:
-            cfg = {
-                "ics_url": "https://www.shuyz.com/githubfiles/china-holiday-calender/master/holidayCal.ics",
-                "offwork_time": "18:00",
-                "autostart": False,
-                "smart_count": True,
-                "refresh_interval_minutes": 60,
-                "topmost": False,
-                "locked": False,
-                "opacity": 1.0,
-            }
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2, ensure_ascii=False)
-            return cfg
-
-    def save_config(self):
-        self.config["topmost"] = self.topmost
-        self.config["locked"] = self.locked
-        self.config["opacity"] = self.opacity
-        with open(self.config_path, "w", encoding="utf-8") as f:
-            json.dump(self.config, f, indent=2, ensure_ascii=False)
-
-    def init_ui(self):
-        self.setWindowTitle("节假日与下班倒计时 v1.3.1  By Null993")
-        central = QtWidgets.QWidget()
-        v = QtWidgets.QVBoxLayout()
-
-        # === 顶部控制栏 ===
-        controls = QtWidgets.QHBoxLayout()
-
-        self.refresh_btn = QtWidgets.QPushButton("刷新 ICS")
-        self.refresh_btn.clicked.connect(self.on_refresh_clicked)
-        controls.addWidget(self.refresh_btn)
-
-        # --- 新增控制组件 ---
-        self.pin_chk = QtWidgets.QCheckBox("置顶")
-        self.pin_chk.setChecked(self.topmost)
-        self.pin_chk.stateChanged.connect(self.on_pin_changed)
-        controls.addWidget(self.pin_chk)
-
-        self.lock_chk = QtWidgets.QCheckBox("锁定")
-        self.lock_chk.setChecked(self.locked)
-        self.lock_chk.stateChanged.connect(self.on_lock_changed)
-        controls.addWidget(self.lock_chk)
-
-        controls.addWidget(QtWidgets.QLabel("透明度"))
-        self.opacity_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
-        self.opacity_slider.setRange(30, 100)
-        self.opacity_slider.setValue(int(self.opacity * 100))
-        self.opacity_slider.setFixedWidth(100)
-        self.opacity_slider.valueChanged.connect(self.on_opacity_changed)
-        controls.addWidget(self.opacity_slider)
-
-        controls.addStretch()
-        v.addLayout(controls)
-
-        # === 节假日列表 ===
-        self.scroll = QtWidgets.QScrollArea()
-        self.scroll.setWidgetResizable(True)
-        self.scroll.setMinimumHeight(200)
-        self.list_container = QtWidgets.QWidget()
-        self.list_layout = QtWidgets.QVBoxLayout()
-        self.list_container.setLayout(self.list_layout)
-        self.scroll.setWidget(self.list_container)
-        v.addWidget(self.scroll, 1)
-
-        # === 底部：下班设置 & 统计 ===
-        bottom = QtWidgets.QHBoxLayout()
-        bottom_left = QtWidgets.QVBoxLayout()
-        grid = QtWidgets.QGridLayout()
-
-        # === 第一行：中午 ===
-        grid.addWidget(QtWidgets.QLabel("中午下班时间 (HH:MM):"), 0, 0)
-        self.off_mid_time_edit = QtWidgets.QLineEdit(self.config.get("offwork_mid_time", "12:00"))
-        self.off_mid_time_edit.setFixedWidth(80)
-        self.off_mid_time_edit.editingFinished.connect(lambda: self.apply_offwork_time("mid"))
-        grid.addWidget(self.off_mid_time_edit, 0, 1)
-        self.mid_countdown_label = QtWidgets.QLabel("中午下班倒计时：--:--:--")
-        grid.addWidget(self.mid_countdown_label, 0, 2, 1, 2)
-
-        # === 第二行：晚上 ===
-        grid.addWidget(QtWidgets.QLabel("晚上下班时间 (HH:MM):"), 1, 0)
-        self.off_time_edit = QtWidgets.QLineEdit(self.config.get("offwork_time", "18:00"))
-        self.off_time_edit.setFixedWidth(80)
-        self.off_time_edit.editingFinished.connect(lambda: self.apply_offwork_time("night"))
-        grid.addWidget(self.off_time_edit, 1, 1)
-        self.night_countdown_label = QtWidgets.QLabel("晚上下班倒计时：--:--:--")
-        grid.addWidget(self.night_countdown_label, 1, 2, 1, 2)
-
-        bottom_left.addLayout(grid)
-        bottom.addLayout(bottom_left)
-        bottom.addStretch()
-
-        # --- 假期统计 ---
-        stats_layout = QtWidgets.QVBoxLayout()
-        self.total_label = QtWidgets.QLabel("总假期天数: -")
-        self.excl_makeup_label = QtWidgets.QLabel("排除调休: 0")
-        self.excl_makeup_weekend_label = QtWidgets.QLabel("排除调休和双休: 0")
-        stats_layout.addWidget(self.total_label)
-        stats_layout.addWidget(self.excl_makeup_label)
-        stats_layout.addWidget(self.excl_makeup_weekend_label)
-        bottom.addLayout(stats_layout)
-
-        v.addLayout(bottom)
-
-        # === 左下角消息提示 ===
-        msg_layout = QtWidgets.QHBoxLayout()
-        self.message_label = QtWidgets.QLabel("")
-        self.message_label.setStyleSheet("color: gray; font-size: 12px;")
-        msg_layout.addWidget(self.message_label)
-        msg_layout.addStretch()
-        v.addLayout(msg_layout)
-
-        # === 状态栏（保留但不用于消息提示）===
-        self.status_bar = QtWidgets.QStatusBar()
-        self.setStatusBar(self.status_bar)
-
-        central.setLayout(v)
+    def build_ui(self):
+        central = W.QWidget()
         self.setCentralWidget(central)
+        outer = W.QVBoxLayout(central)
+        outer.setContentsMargins(0, 2, 0, 0)
+        outer.setSpacing(0)
+        self.title = TitleBar(self)
+        outer.addWidget(self.title)
+        separator = W.QFrame(objectName="titleSeparator")
+        separator.setFixedHeight(1)
+        outer.addWidget(separator)
+        self.pin, self.lock, self.options = self.title.pin, self.title.lock, self.title.options
+        self.save_timer = C.QTimer(self, interval=300, singleShot=True)
+        self.save_timer.timeout.connect(self.save)
+        self.title.opacity.valueChanged.connect(self.change_opacity)
+        layout = W.QVBoxLayout()
+        outer.addLayout(layout, 1)
+        layout.setContentsMargins(20, 7, 20, 14)
+        layout.setSpacing(14)
 
-        self.setMinimumSize(700, 400)
-        self.resize(700, 500)
-        self.setWindowOpacity(self.opacity)
+        cards = W.QHBoxLayout()
+        cards.setSpacing(14)
+        holiday, left = card("holiday")
+        self.upcoming = label("下一个假期")
+        self.remaining = label("正在加载…", "value")
+        self.dates = label("正在读取本地日历")
+        for widget in (self.upcoming, self.remaining, self.dates):
+            left.addWidget(widget)
+        work, right = card("work")
+        self.shift = label("今日下班")
+        self.timer_text = label("--:--:--", "clock")
+        right.addWidget(self.shift)
+        right.addWidget(self.timer_text)
+        times = W.QHBoxLayout()
+        times.setSpacing(8)
+        self.times = {}
+        for name, key in [("午间", "offwork_mid_time"), ("晚间", "offwork_time")]:
+            edit = W.QTimeEdit(C.QTime.fromString(self.config[key], "HH:mm"))
+            edit.setDisplayFormat("HH:mm")
+            edit.setAccessibleName(name + "下班时间")
+            edit.setToolTip("点击修改" + name + "下班时间")
+            edit.setKeyboardTracking(False)
+            edit.setButtonSymbols(W.QAbstractSpinBox.ButtonSymbols.NoButtons)
+            edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            edit.setFixedSize(64, 26)
+            edit.timeChanged.connect(lambda value, k=key: self.change_time(k, value))
+            self.times[key] = edit
+            times.addWidget(label(name))
+            times.addWidget(edit)
+            times.addSpacing(4)
+        times.addStretch()
+        right.addLayout(times)
+        cards.addWidget(holiday, 1)
+        cards.addWidget(work, 1)
+        layout.addLayout(cards)
 
-        # 托盘
-        self.tray = QtWidgets.QSystemTrayIcon(self)
-        icon_path = resource_path(ICON_PATH)
-        icon = QtGui.QIcon(icon_path)
+        panel, content = card("list")
+        bar = W.QHBoxLayout()
+        bar.addWidget(label("假期安排", "section"))
+        bar.addStretch()
+        self.reload = W.QPushButton("刷新日历")
+        # Keep the heading and table in place while the lock hides this button.
+        policy = self.reload.sizePolicy()
+        policy.setRetainSizeWhenHidden(True)
+        self.reload.setSizePolicy(policy)
+        self.reload.clicked.connect(self.refresh)
+        bar.addWidget(self.reload)
+        content.addLayout(bar)
+        self.table = W.QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["节日", "日期", "放假天数", "扣除调休", "再扣除周末", "倒计时"])
+        self.table.setShowGrid(False)
+        self.table.setSelectionMode(W.QAbstractItemView.SelectionMode.NoSelection)
+        self.table.setEditTriggers(W.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(38)
+        head = self.table.horizontalHeader()
+        head.setSectionsClickable(False)
+        head.setSectionResizeMode(W.QHeaderView.ResizeMode.Stretch)
+        for col, size in [(1, 174), (5, 135)]:
+            head.setSectionResizeMode(col, W.QHeaderView.ResizeMode.Fixed)
+            head.resizeSection(col, size)
+        self.empty = label("正在加载假期安排…")
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        content.addWidget(self.empty, 1)
+        content.addWidget(self.table, 1)
+        self.table.hide()
+        layout.addWidget(panel, 1)
+        footer = W.QHBoxLayout()
+        self.stats = label("")
+        self.status = label("正在同步…")
+        footer.addWidget(self.stats)
+        footer.addStretch()
+        footer.addWidget(self.status)
+        layout.addLayout(footer)
 
-
-
-        if icon.isNull():
-            pix = QtGui.QPixmap(32, 32)
-            pix.fill(QtGui.QColor("orange"))
-            icon = QtGui.QIcon(pix)
-        self.tray.setIcon(icon)
-        menu = QtWidgets.QMenu()
-        show_action = menu.addAction("显示主界面")
-        show_action.triggered.connect(self.show_and_raise)
-        exit_action = menu.addAction("退出")
-        exit_action.triggered.connect(self.force_quit)
-        self.tray.setContextMenu(menu)
-        self.tray.activated.connect(self.on_tray_activated)
+    def start(self, login=False):
         self.tray.show()
-
-        QtCore.QTimer.singleShot(100, self._apply_window_state)
-
-    # === 新增：专用消息提示函数 ===
-    def show_message(self, text: str, duration: int = 3000):
-        """在左下角固定label中输出短暂消息"""
-        self.message_label.setText(text)
-        QtCore.QTimer.singleShot(duration, lambda: self.message_label.setText(""))
-
-    # === 替换逻辑：按钮与开关消息 ===
-    def on_refresh_clicked(self):
-        self.show_message("正在刷新假期数据...")
-        self.load_ics_and_refresh()
-
-
-    def on_pin_changed(self, state):
-        self.toggle_topmost(state)
-        self.show_message("窗口已置顶" if state else "窗口已取消置顶")
-
-    def on_lock_changed(self, state):
-        self.toggle_lock(state)
-        self.show_message("窗口已锁定" if state else "窗口已解锁")
-
-    def on_opacity_changed(self, value):
-        self.change_opacity(value)
-        self.show_message(f"透明度：{value}%")
-
-    def _apply_window_state(self):
-        """应用配置中的窗口状态"""
-        # 修复3: 先设置置顶状态
-        if self.topmost:
-            self.setWindowFlags(self.windowFlags() | QtCore.Qt.WindowType.WindowStaysOnTopHint)
+        if self.locked or not (login and self.config["start_hidden"] and self.tray.isSystemTrayAvailable()):
             self.show()
+        self.clock.start()
+        self.theme_timer.start()
+        self.refresh(initial=True)
 
-        # 修复4: 再应用锁定状态（避免重复show造成闪烁）
-        if self.locked:
-            current_size = self.size()
-            self.setMinimumSize(current_size)
-            self.setMaximumSize(current_size)
-            self.setWindowTitle("节假日与下班倒计时 🔒")
-
-    # === 修复5: 优化置顶切换逻辑，减少闪烁 ===
-    def toggle_topmost(self, state):
-        self.topmost = bool(state)
-        self.save_config()
-
-        # 保存旧的窗口标志
-        old_flags = self.windowFlags()
-        new_flags = None
-
-        if self.topmost:
-            new_flags = old_flags | QtCore.Qt.WindowType.WindowStaysOnTopHint
-        else:
-            new_flags = old_flags & ~QtCore.Qt.WindowType.WindowStaysOnTopHint
-
-        # 如果窗口标志没有改变，直接返回
-        if new_flags == old_flags:
-            return
-
-        # 保存窗口的几何位置
-        geometry = self.geometry()
-        was_visible = self.isVisible()
-
-        # 设置新的窗口标志
-        self.setWindowFlags(new_flags)
-
-        # 如果窗口原本可见，才调用 show()
-        if was_visible:
-            self.show()
-
-        # 恢复窗口的几何位置
-        self.setGeometry(geometry)
-
-    # === 修复6: 修复锁定功能 ===
-    def toggle_lock(self, state):
-        self.locked = bool(state)
-        self.save_config()
-
-        if self.locked:
-            # 锁定：固定当前尺寸
-            current_size = self.size()
-            self.setMinimumSize(current_size)
-            self.setMaximumSize(current_size)
-            self.setWindowTitle("节假日与下班倒计时 🔒")
-        else:
-            # 解锁：恢复可调整大小
-            self.setMinimumSize(700, 400)
-            self.setMaximumSize(16777215, 16777215)  # Qt默认最大值
-            self.setWindowTitle("节假日与下班倒计时")
+    def apply_theme(self):
+        self.setStyleSheet(stylesheet(self.config["theme"]))
+        self.title.update_icons(*title_colors(self.config["theme"]))
 
     def change_opacity(self, value):
-        self.opacity = value / 100.0
-        self.setWindowOpacity(self.opacity)
-        self.save_config()
+        self.title.percent.setText(f"{value}%")
+        self.config["opacity"] = value / 100
+        self.setWindowOpacity(self.config["opacity"])
+        self.save_timer.start()
 
-    def show_and_raise(self):
-        self.show()
-        self.showNormal()
+    def change_time(self, key, value):
+        self.config[key] = value.toString("HH:mm")
+        self.tick()
+        self.save_timer.start()
+
+    def apply_settings(self):
+        self.apply_theme()
+        self.setWindowOpacity(self.config["opacity"])
+        self.sync.start(self.config["refresh_interval_minutes"] * 60000)
+        self.tick()
+
+    def settings(self):
+        if self.locked or W.QApplication.activeModalWidget():
+            return
+        dialog = Settings(self)
+        if dialog.exec():
+            self.apply_settings()
+            self.save()
+        dialog.deleteLater()
+
+    def set_startup(self, enabled):
+        if self.locked or sys.platform != "win32":
+            return False
+        try:
+            autostart.set_enabled(enabled)
+            return True
+        except OSError as exc:
+            W.QMessageBox.warning(W.QApplication.activeModalWidget() or self, "无法修改启动项", str(exc))
+            return False
+
+    def save(self):
+        if not self.isMinimized() and not self.locked:
+            self.config["geometry"] = bytes(self.saveGeometry().toBase64()).decode()
+        self.config.update(locked=self.locked, topmost=self.pin.isChecked())
+        try:
+            write_atomic(self.path, json.dumps(self.config, indent=2, ensure_ascii=False))
+        except OSError:
+            self.status.setText("设置保存失败，请检查目录权限")
+
+    def toggle_pin(self, checked):
+        if self.locked:
+            return
+        flag = Qt.WindowType.WindowStaysOnTopHint
+        handle = self.windowHandle()
+        if handle is None:
+            # A login launch can start in the tray before a native window exists.
+            self.setWindowFlag(flag, checked)
+        else:
+            # QWidget.setWindowFlag hides a visible window. Update the native
+            # window in place, then mirror only this bit in QWidget's flags.
+            handle.setFlag(flag, checked)
+            flags = self.windowFlags()
+            self.overrideWindowFlags(flags | flag if checked else flags & ~flag)
+        self.save()
+
+    def toggle_lock(self, checked):
+        if checked == self.locked:
+            return
+        visible = self.isVisible()
+        self.tray.click.stop()
+        if checked:
+            if self.isMinimized() or (not visible and self.tray.isVisible()):
+                self.restore()
+                visible = True
+            self.before_lock = self.saveGeometry()
+            self.config["geometry"] = bytes(self.before_lock.toBase64()).decode()
+            rect = self.geometry()
+            self.setWindowState(Qt.WindowState.WindowNoState)
+            self.setFixedSize(rect.size())
+            self.setGeometry(rect)
+            self.anchor = rect.topLeft()
+        else:
+            self.locked = False
+            self.setMaximumSize(16777215, 16777215)
+            self.setMinimumSize(740, 475)
+            self.restoreGeometry(self.before_lock)
+        self.locked = checked
+        self.title.set_locked(checked)
+        for edit in self.times.values():
+            edit.setEnabled(not checked)
+        self.reload.setVisible(not checked)
+        self.reload.setEnabled(not checked and not self.busy)
+        self.table.setEnabled(not checked)
+        self.tray.sync()
+        if visible:
+            self.show()
+        self.save()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        if self.locked and self.isVisible() and self.geometry().topLeft() != self.anchor:
+            # Keep the unlock button reachable if the active monitor disappears.
+            area = self.screen().availableGeometry()
+            if not any(screen.availableGeometry().contains(
+                    self.anchor + self.lock.mapTo(self, self.lock.rect().center()))
+                    for screen in G.QGuiApplication.screens()):
+                self.anchor = C.QPoint(area.right() - self.width(), area.top())
+            self.setGeometry(C.QRect(self.anchor, self.size()))
+
+    def nativeEvent(self, event_type, message):
+        if sys.platform == "win32" and not self.quitting:
+            from ctypes.wintypes import MSG
+            msg = MSG.from_address(int(message))
+            if not self.locked:
+                if msg.message == 0x0084 and not self.isMaximized():
+                    hit = resize_hit(self, msg.lParam)
+                    if hit:
+                        return True, hit
+                return False, 0
+            # Block system-menu and keyboard requests, including Alt+F4 and Win+Down.
+            if msg.message == 0x0010 or (msg.message == 0x0112 and
+                    (msg.wParam & 0xfff0) in (0xf000, 0xf010, 0xf020, 0xf030, 0xf060)):
+                return True, 0
+        return False, 0
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == C.QEvent.Type.WindowStateChange:
+            self.title.update_maximize()
+        if (event.type() == C.QEvent.Type.WindowStateChange and self.locked
+                and (self.isMinimized() or self.isMaximized())):
+            self.showNormal()
+
+    def restore(self):
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
         self.raise_()
         self.activateWindow()
 
-    def on_tray_activated(self, reason):
-        if reason == QtWidgets.QSystemTrayIcon.ActivationReason.Trigger:
-            self.show_and_raise()
+    def toggle_visible(self):
+        if self.locked:
+            return
+        if self.isVisible() and not self.isMinimized() and self.tray.isSystemTrayAvailable():
+            self.save()
+            self.hide()
+        else:
+            self.restore()
 
     def closeEvent(self, event):
-        if getattr(self, "_force_quit", False):
+        if self.quitting:
             event.accept()
             return
         event.ignore()
-        self.hide()
-        self.tray.showMessage("节假日倒计时", "程序已最小化到托盘，双击图标可以恢复。",
-                              QtWidgets.QSystemTrayIcon.MessageIcon.Information, 2000)
+        if self.locked:
+            return
+        if self.config["close_to_tray"] and self.tray.isSystemTrayAvailable() and self.tray.isVisible():
+            self.hide()
+            if self.config["tray_tip"]:
+                self.tray.showMessage("节假日倒计时", "已隐藏至托盘，单击图标即可恢复。")
+                self.config["tray_tip"] = False
+            self.save()
+        else:
+            self.quit()
 
+    def quit(self):
+        if not self.locked:
+            self.quitting = True
+            W.QApplication.quit()
 
-    def force_quit(self):
-        self._force_quit = True
+    def shutdown(self):
+        self.save()
         self.tray.hide()
-        QApplication.quit()
 
+    def refresh(self, *, initial=False):
+        if self.busy:
+            return
+        self.busy = True
+        self.reload.setEnabled(False)
+        self.status.setText("正在同步…")
+        args = (self.config["ics_url"], self.path.with_name("holiday_data.ics"), self.results, initial)
+        Thread(target=fetcher.refresh, args=args, daemon=True).start()
+        self.poll.start()
 
-
-
-
-    def start_timers(self):
-        self.ui_timer = QtCore.QTimer(self)
-        self.ui_timer.timeout.connect(self.update_countdowns)
-        self.ui_timer.start(1000)
-
-        interval_ms = int(self.config.get("refresh_interval_minutes", 60)) * 60 * 1000
-        self.refresh_timer = QtCore.QTimer(self)
-        self.refresh_timer.timeout.connect(self.load_ics_and_refresh)
-        self.refresh_timer.start(interval_ms)
-
-    def clear_list(self):
-        while self.list_layout.count():
-            item = self.list_layout.takeAt(0)
-            widget = item.widget()
-            if widget:
-                widget.setParent(None)
-
-    def load_ics_and_refresh(self):
-        """
-        尝试从远端拉取 ICS 并更新本地缓存；若失败则回退到本地缓存（如果存在）。
-        1. 请求成功后校验内容完整性（BEGIN:VCALENDAR / END:VCALENDAR / 至少一个 VEVENT）。
-        2. 保存时采用原子写入（先写入临时文件再替换）。
-        3. 如果远端数据无效但本地有缓存，使用本地并提示；如果本地也没有缓存则报错并返回。
-        """
-        ics_url = self.config.get("ics_url")
-        data = None
-        cache_path = resource_path(ICS_CACHE_PATH)
-        cache_dir = os.path.dirname(cache_path) or "."
-
-        # UI 反馈：开始请求
-        self.refresh_btn.setText("正在获取 ICS...")
-        QtWidgets.QApplication.processEvents()
-
-        # 1) 尝试请求远端 ICS
+    def receive(self):
         try:
-            resp = requests.get(ics_url, timeout=10)
-            resp.raise_for_status()
-            candidate = resp.text
+            rows, status, finished = self.results.get_nowait()
+        except Empty:
+            return
+        if finished:
+            self.poll.stop()
+            self.busy = False
+            self.reload.setEnabled(not self.locked)
+        if rows is None and self.rows:
+            status += " · 显示本地日历"
+        self.status.setText(status)
+        if rows is not None or not self.rows:
+            self.display(rows or [])
 
-            # 简单的完整性校验 —— 确保是一个 calendar 且至少有一个 VEVENT
-            text_lower = candidate.upper()
-            valid = ("BEGIN:VCALENDAR" in text_lower) and ("END:VCALENDAR" in text_lower) and ("BEGIN:VEVENT" in text_lower)
+    def display(self, rows):
+        self.rows = rows
+        self.empty.setVisible(not rows)
+        self.table.setVisible(bool(rows))
+        self.table.setRowCount(len(rows))
+        for index, h in enumerate(rows):
+            dates = f"{h.begin:%Y.%m.%d}"
+            if h.begin.date() != h.end.date():
+                dates += f" – {h.end:%m.%d}"
+            values = (h.name, dates, h.duration, h.days_excl_makeup, h.days_excl_makeup_weekend, "")
+            for col, value in enumerate(values):
+                item = W.QTableWidgetItem(str(value))
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                self.table.setItem(index, col, item)
+        if rows:
+            total, adjusted, net = compute_smart_holiday_days(rows)
+            self.stats.setText(f"总计 {total} 天     扣除调休 {adjusted} 天     再扣除周末 {net} 天")
+        else:
+            self.stats.clear()
+            self.empty.setText("暂无后续假期，请检查网络或稍后刷新日历")
+            self.upcoming.setText("下一个假期")
+            self.remaining.setText("暂无安排")
+            self.dates.setText("等待日历更新")
+        self.tick()
 
-            if not valid:
-                # 远端返回但内容看起来不完整 -> 不覆盖本地缓存
-                raise ValueError("远端 ICS 内容校验失败（不包含 BEGIN:VCALENDAR/END:VCALENDAR/BEGIN:VEVENT）")
-
-            # 远端 ICS 看起来有效，保存到本地（原子写入）
-            try:
-                os.makedirs(cache_dir, exist_ok=True)
-                tmp_path = cache_path + ".tmp"
-                with open(tmp_path, "w", encoding="utf-8") as tf:
-                    tf.write(candidate)
-                # 原子替换（Windows 下也可用）
-                os.replace(tmp_path, cache_path)
-                print(f"✅ 已更新本地 ICS 缓存: {cache_path}")
-                self.show_message("已成功更新假期数据（使用远端 ICS）", duration=4000)
-                data = candidate
-            except Exception as save_exc:
-                # 保存失败：回退到本地缓存（如果存在）
-                print(f"⚠️ 保存本地 ICS 失败: {save_exc}")
-                # 尝试使用本地缓存
-                if os.path.exists(cache_path):
-                    with open(cache_path, "r", encoding="utf-8") as f:
-                        data = f.read()
-                    self.notify("注意", "远端 ICS 获取成功但无法写入本地缓存，已使用本地缓存。")
-                else:
-                    self.notify("错误", f"无法保存远端 ICS，本地也没有缓存（错误：{save_exc}）")
-                    self.refresh_btn.setText("刷新 ICS")
-                    return
-
-        except requests.RequestException as req_e:
-            # 网络或请求层面错误：回退到本地缓存（如果存在）
-            print(f"⚠️ 获取 ICS 失败（网络/请求错误）：{req_e}")
-            if os.path.exists(cache_path):
-                with open(cache_path, "r", encoding="utf-8") as f:
-                    data = f.read()
-                # 离线模式提示
-                self.notify("离线模式", "无法获取最新假期信息，已使用本地缓存。")
-            else:
-                self.notify("错误", f"无法获取假期数据，且没有本地缓存。网络错误：{req_e}")
-                self.refresh_btn.setText("刷新 ICS")
-                return
-        except ValueError as val_e:
-            # 远端返回但内容无效
-            print(f"⚠️ 远端 ICS 内容无效：{val_e}")
-            if os.path.exists(cache_path):
-                with open(cache_path, "r", encoding="utf-8") as f:
-                    data = f.read()
-                self.notify("提示", "远端假期数据不完整，已使用本地缓存。")
-            else:
-                self.notify("错误", f"远端假期数据不完整，且没有本地缓存。详情：{val_e}")
-                self.refresh_btn.setText("刷新 ICS")
-                return
-        except Exception as unexpected:
-            # 其他不可预期异常
-            print(f"⚠️ 获取/处理 ICS 发生未预期错误：{unexpected}")
-            if os.path.exists(cache_path):
-                with open(cache_path, "r", encoding="utf-8") as f:
-                    data = f.read()
-                self.notify("提示", "处理假期数据时出错，已使用本地缓存。")
-            else:
-                self.notify("错误", f"发生错误且没有本地缓存：{unexpected}")
-                self.refresh_btn.setText("刷新 ICS")
-                return
-        finally:
-            # 恢复按钮文本（如果未提前 return）
-            self.refresh_btn.setText("刷新 ICS")
-
-        # 2) 解析 data 并刷新 UI
-        if data:
-            try:
-                holidays = parse_ics(data)
-                holidays = merge_and_filter_holidays(holidays)
-                self.holidays = holidays
-                self.refresh_list()
-                self.refresh_stats()
-            except Exception as parse_exc:
-                print(f"⚠️ 解析 ICS 失败：{parse_exc}")
-                self.notify("错误", f"解析假期数据失败：{parse_exc}")
-
-    def refresh_list(self):
-        self.clear_list()
-        self.items = []
-        flag_head = False
-        for h in self.holidays:
-            if not flag_head:
-                item = HolidayItemWidget(MainWindow.HOLIDAY_HAED)
-                self.items.append(item)
-                self.list_layout.addWidget(item)
-                flag_head = True
-            item = HolidayItemWidget(h)
-            self.items.append(item)
-            self.list_layout.addWidget(item)
-        self.list_layout.addStretch()
-
-    def refresh_stats(self):
-        total, excl_makeup, excl_makeup_weekend = compute_smart_holiday_days(self.holidays)
-        self.total_label.setText(f"总天数: {total}")
-        self.excl_makeup_label.setText(f"排除调休: {excl_makeup}")
-        self.excl_makeup_weekend_label.setText(f"排除调休和双休: {excl_makeup_weekend}")
-
-    def update_countdowns(self):
+    def tick(self):
         now = datetime.now()
-        for item in self.items:
-            if item.holiday.flag_None:
-                continue
-            item.update_countdown(now=now)
-
-        try:
-            # === 中午下班倒计时 ===
-            hh, mm = map(int, self.config.get("offwork_mid_time", "12:00").split(":"))
-            mid_off = datetime.combine(datetime.today(), dt_time(hour=hh, minute=mm))
-            t_mid = time_until(mid_off, now=now)
-            if t_mid.total_seconds() <= 0:
-                self.mid_countdown_label.setText("中午下班倒计时：已过时间")
-            else:
-                sec = int(t_mid.total_seconds())
-                h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
-                self.mid_countdown_label.setText(f"中午下班倒计时：{h}时 {m}分 {s}秒")
-
-            # === 晚上下班倒计时 ===
-            hh, mm = map(int, self.config.get("offwork_time", "18:00").split(":"))
-            night_off = datetime.combine(datetime.today(), dt_time(hour=hh, minute=mm))
-            t_night = time_until(night_off, now=now)
-            if t_night.total_seconds() <= 0:
-                self.night_countdown_label.setText("晚上下班倒计时：已过时间")
-            else:
-                sec = int(t_night.total_seconds())
-                h, m, s = sec // 3600, (sec % 3600) // 60, sec % 60
-                self.night_countdown_label.setText(f"晚上下班倒计时：{h}时 {m}分 {s}秒")
-
-        except Exception:
-            self.mid_countdown_label.setText("中午下班倒计时：格式错误")
-            self.night_countdown_label.setText("晚上下班倒计时：格式错误")
-
-    def apply_offwork_time(self, which="both"):
-        try:
-            changed = False
-            if which in ("mid", "both"):
-                time_mid = self.off_mid_time_edit.text().strip()
-                hh, mm = map(int, time_mid.split(":"))
-                assert 0 <= hh < 24 and 0 <= mm < 60
-                self.config["offwork_mid_time"] = time_mid
-                changed = True
-
-            if which in ("night", "both"):
-                time_night = self.off_time_edit.text().strip()
-                hh, mm = map(int, time_night.split(":"))
-                assert 0 <= hh < 24 and 0 <= mm < 60
-                self.config["offwork_time"] = time_night
-                changed = True
-
-            if changed:
-                self.save_config()
-                self.show_message("配置已保存")
-        except Exception:
-            self.notify("错误", "时间格式应为 HH:MM（24 小时）")
-
-
-    def show_status_message(self, msg: str, duration: int = 2000):
-        """在状态栏显示短暂提示（自动淡出）"""
-        label = QtWidgets.QLabel(msg)
-        self.status_bar.addWidget(label)
-        self.status_bar.showMessage(msg)
-
-        # 使用 QTimer 延时清空
-        QtCore.QTimer.singleShot(duration, lambda: self.status_bar.clearMessage())
-
+        if self.rows and self.rows[0].end.date() < now.date():
+            self.display([h for h in self.rows if h.end.date() >= now.date()])
+            return
+        tip = [f"节假日倒计时 v{W.QApplication.applicationVersion()}"]
+        for index, h in enumerate(self.rows):
+            delta = time_until(h.begin, now)
+            active = delta.total_seconds() <= 0
+            value = "进行中" if active else f"{delta.days}天 {countdown(delta.seconds)}"
+            self.table.item(index, 5).setText(value)
+            if index == 0:
+                self.upcoming.setText("当前假期" if active else "下一个假期")
+                days = delta.days
+                if active:
+                    state = "进行中"
+                elif days:
+                    hours = delta.seconds // 3600
+                    state = f"还有 {days} 天" + (f" {hours} 小时" if hours else "")
+                else:
+                    state = "明天放假"
+                title = f"{h.name}   {state}"
+                self.remaining.setText(title)
+                dates = f"{h.begin:%m月%d日}"
+                if h.duration > 1:
+                    dates += f" – {h.end:%m月%d日}"
+                self.dates.setText(f"{dates}    共 {h.duration} 天")
+                tip.append(title)
+        mid, night = self.config["offwork_mid_time"], self.config["offwork_time"]
+        shifts = sorted([(mid, "午间"), (night, "晚间")])
+        upcoming = []
+        for text, period in shifts:
+            hour, minute = map(int, text.split(":"))
+            seconds = (now.replace(hour=hour, minute=minute, second=0, microsecond=0) - now).total_seconds()
+            if seconds > 0:
+                upcoming.append((period, countdown(seconds)))
+                tip.append(f"{period}下班还有 {countdown(seconds)}")
+        if upcoming:
+            period, remaining = upcoming[0]
+            self.shift.setText(f"距{period}下班")
+            self.timer_text.setText(remaining)
+            if len(upcoming) == 2:
+                self.shift.setText(f"距{period}下班      ·      距{upcoming[1][0]}下班 {upcoming[1][1]}")
+        else:
+            self.shift.setText("今日下班")
+            self.timer_text.setText("已下班")
+            tip.append("今日已下班")
+        self.tray.setToolTip("\n".join(tip))
